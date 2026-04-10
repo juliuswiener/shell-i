@@ -23,7 +23,7 @@ done
 # ── system context ─────────────────────────────────────────────────
 SYSTEM_CTX="System: Arch Linux (rolling), kernel 6.x, fish shell, xmonad (X11, no DE)
 CPU: AMD Ryzen 5 5600X | GPU: AMD RX 6800 XT (amdgpu) | RAM: 16GB
-pacman/yay | pipewire/wpctl | NetworkManager/nmcli | brightnessctl/xrandr | xclip"
+pacman/paru | pipewire/wpctl | NetworkManager/nmcli | brightnessctl/xrandr | xclip"
 
 INSTRUCTION="You are a concise Linux command assistant for the system above.
 Respond with ONLY the shell command(s) — no explanation, no markdown fences, no preamble.
