@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ai - Ask AI for shell commands
+# Usage: ai "how do I change screen brightness"
+#        ai -b codex "question"   (uses OpenAI / gpt-4.1-mini)
+#        ai -b gemini "question"  (uses Gemini API / gemini-2.5-flash)
+#
+# Env: AI_BACKEND=gemini|codex  GEMINI_API_KEY=...  OPENAI_API_KEY=...
+
+BACKEND="${AI_BACKEND:-codex}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -b|--backend) BACKEND="$2"; shift 2 ;;
+    -h|--help) echo "Usage: ai [-b gemini|codex] \"your question\""; exit 0 ;;
+    *) break ;;
+  esac
+done
+
+[[ $# -eq 0 ]] && { echo "Usage: ai [-b gemini|codex] \"your question\""; exit 0; }
+
+# ── system context ─────────────────────────────────────────────────
+SYSTEM_CTX="System: Arch Linux (rolling), kernel 6.x, fish shell, xmonad (X11, no DE)
+CPU: AMD Ryzen 5 5600X | GPU: AMD RX 6800 XT (amdgpu) | RAM: 16GB
+pacman/yay | pipewire/wpctl | NetworkManager/nmcli | brightnessctl/xrandr | xclip"
+
+INSTRUCTION="You are a concise Linux command assistant for the system above.
+Respond with ONLY the shell command(s) — no explanation, no markdown fences, no preamble.
+If multiple commands are needed, put each on its own line.
+If the question is not about a command, answer briefly in 1-2 sentences."
+
+SYS_MSG="$SYSTEM_CTX"$'\n'"$INSTRUCTION"
+
+# ── colours ────────────────────────────────────────────────────────
+B='\033[1m' D='\033[2m' C='\033[36m' G='\033[32m' Y='\033[33m' RED='\033[31m' R='\033[0m'
+
+# ── OpenAI API (codex backend) ─────────────────────────────────────
+ask_openai() {
+  local prompt="$1" prev="${2:-}"
+  [[ -z "${OPENAI_API_KEY:-}" ]] && { echo "Set OPENAI_API_KEY"; return 1; }
+
+  local msgs
+  if [[ -z "$prev" ]]; then
+    msgs=$(jq -n --arg s "$SYS_MSG" --arg q "$prompt" \
+      '[{"role":"system","content":$s},{"role":"user","content":$q}]')
+  else
+    msgs=$(jq -n --arg s "$SYS_MSG" --arg p "$prev" --arg q "$prompt" \
+      '[{"role":"system","content":$s},{"role":"assistant","content":$p},{"role":"user","content":$q}]')
+  fi
+
+  local resp
+  resp=$(curl -sS https://api.openai.com/v1/chat/completions \
+    -H "Authorization: Bearer $OPENAI_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -n --argjson m "$msgs" '{"model":"gpt-4.1-mini","messages":$m,"temperature":0.2,"max_tokens":512}')")
+
+  local err
+  err=$(printf '%s' "$resp" | jq -r '.error.message // empty' 2>/dev/null)
+  [[ -n "$err" ]] && { echo "API error: $err"; return 1; }
+  printf '%s' "$resp" | jq -r '.choices[0].message.content'
+}
+
+# ── Gemini API ─────────────────────────────────────────────────────
+ask_gemini() {
+  local prompt="$1" prev="${2:-}"
+  [[ -z "${GEMINI_API_KEY:-}" ]] && { echo "Set GEMINI_API_KEY (get one at https://aistudio.google.com/apikey)"; return 1; }
+
+  local contents
+  if [[ -z "$prev" ]]; then
+    contents=$(jq -n --arg q "$prompt" '[{"role":"user","parts":[{"text":$q}]}]')
+  else
+    contents=$(jq -n --arg p "$prev" --arg q "$prompt" \
+      '[{"role":"user","parts":[{"text":"(previous answer for context)"}]},{"role":"model","parts":[{"text":$p}]},{"role":"user","parts":[{"text":$q}]}]')
+  fi
+
+  local resp
+  resp=$(curl -sS \
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$GEMINI_API_KEY" \
+    -H 'Content-Type: application/json' \
+    -d "$(jq -n --arg s "$SYS_MSG" --argjson c "$contents" \
+      '{"system_instruction":{"parts":[{"text":$s}]},"contents":$c,"generationConfig":{"temperature":0.2,"maxOutputTokens":512}}')")
+
+  local err
+  err=$(printf '%s' "$resp" | jq -r '.error.message // empty' 2>/dev/null)
+  [[ -n "$err" ]] && { echo "API error: $err"; return 1; }
+  printf '%s' "$resp" | jq -r '.candidates[0].content.parts[0].text'
+}
+
+# ── router ─────────────────────────────────────────────────────────
+ask_ai() {
+  case "$BACKEND" in
+    gemini)  ask_gemini "$@" ;;
+    codex)   ask_openai "$@" ;;
+    *)       echo "Unknown backend: $BACKEND" >&2; exit 1 ;;
+  esac
+}
+
+# ── main ───────────────────────────────────────────────────────────
+question="$*"
+prev_answer=""
+echo -e "${D}[$BACKEND]${R} Thinking..."
+answer=$(ask_ai "$question" "" || true)
+[[ -z "$answer" ]] && { echo -e "${RED}No response from $BACKEND${R}"; exit 1; }
+
+while true; do
+  echo ""
+  echo -e "${C}${B}${answer}${R}"
+  echo ""
+  echo -e "  ${G}r${R} Run    ${Y}c${R} Copy    ${G}f${R} Follow-up    ${D}q${R} Quit"
+  read -rsn1 choice
+
+  case "$choice" in
+    r|R)
+      echo -e "${D}Running...${R}"
+      eval "$answer"
+      ;;
+    c|C)
+      # Write command to temp file for fish wrapper to inject into prompt
+      printf '%s' "$answer" > /tmp/.ai-paste-cmd
+      exit 0
+      ;;
+    f|F)
+      read -rp ">> " followup
+      [[ -z "$followup" ]] && continue
+      echo -e "${D}[$BACKEND]${R} Thinking..."
+      prev_answer="$answer"
+      answer=$(ask_ai "$followup" "$prev_answer" || true)
+      [[ -z "$answer" ]] && { echo -e "${RED}No response${R}"; answer="$prev_answer"; continue; }
+      ;;
+    q|Q|"")
+      exit 0
+      ;;
+    *)
+      echo -e "${D}[$BACKEND]${R} Thinking..."
+      prev_answer="$answer"
+      answer=$(ask_ai "$choice" "$prev_answer" || true)
+      [[ -z "$answer" ]] && { echo -e "${RED}No response${R}"; answer="$prev_answer"; continue; }
+      ;;
+  esac
+done
